@@ -38,27 +38,17 @@ _TOP_DB = 80
 _NORM_MEAN = -13.369
 _NORM_STD = 13.162
 
-# torch's MPS backend mishandles convolutions whose weight has more than 2**16
-# output channels -- exactly the regime the prototype layer runs in, since it
-# convolves with one channel per prototype (188,440 for BirdCODE). Upstream:
+# torch's MPS backend gets conv2d wrong when the weight has more than 2**16
+# output channels (https://github.com/pytorch/pytorch/issues/142836). The
+# prototype layer is affected: it has one output channel per prototype, 188,440
+# for BirdCODE. Depending on the torch and macOS version, the bug either
+# returns wrong values without any error or raises NotImplementedError
+# (https://github.com/pytorch/pytorch/issues/144445).
 #
-#   https://github.com/pytorch/pytorch/issues/129207  original find (conv1d)
-#   https://github.com/pytorch/pytorch/issues/142836  conv2d regression, open,
-#       labelled "correctness (silent)"; reintroduced for macOS >= 15.1 by
-#       https://github.com/pytorch/pytorch/pull/140726
-#   https://github.com/pytorch/pytorch/issues/142515  why the guard stops
-#       firing: it checks every output dim, not just out_channels
-#
-# The symptom is version- and OS-dependent: some builds raise
-# NotImplementedError (pytorch/pytorch#144445, #152278), others silently return
-# garbage. On torch 2.11 / macOS 15 here it is silent, and also needs a
-# non-trivial spatial extent -- 200,000 channels over a 2x3 output is fine while
-# 70,000 over 4x4 is not, consistent with the too-broad guard in #142515.
-#
-# Upstream suggests PYTORCH_ENABLE_MPS_FALLBACK, which moves the whole op to the
-# CPU. Chunking below the limit is ours: it keeps the work on the GPU and is
-# bit-identical to the CPU result. See tests/unittests/test_device.py, whose MPS
-# case fails once plain conv2d stops misbehaving and this can be dropped.
+# `_chunked_conv2d` splits the weight so that no single conv2d call has more
+# than 2**16 output channels. Both forms of the bug only occur above that
+# limit, so the fix does not depend on which form a build has. On a build
+# without the bug, it only adds a few extra kernel launches.
 _MPS_CONV_OUT_CHANNEL_LIMIT = 65_536
 
 # ── Mel spectrogram (matching AudioProtoNetFeatureExtractor exactly) ──────
@@ -105,8 +95,9 @@ def _chunked_conv2d(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
     On every backend except MPS this is a plain `F.conv2d`. On MPS the weight is
     split along its output-channel axis so no single call exceeds
-    `_MPS_CONV_OUT_CHANNEL_LIMIT`; the concatenated result is bit-identical to
-    the CPU one. See that constant for the upstream torch bug this dodges.
+    `_MPS_CONV_OUT_CHANNEL_LIMIT`; the concatenated result matches the CPU one
+    to float32 tolerance. See that constant for the upstream torch bug this
+    dodges.
 
     Parameters
     ----------
